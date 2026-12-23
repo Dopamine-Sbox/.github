@@ -1,8 +1,8 @@
 <div align="center">
 
-# Dopamine-Sbox
+# Dopamine Interactive (`Dopamine-Sbox`)
 
-Community projects, infrastructure, and developer tooling for the s&box ecosystem.
+Independent s&box game studio, open-source dedicated server tooling, and AI-assisted game production pipelines.
 
 [![s&box](https://img.shields.io/badge/s%26box-Community%20Projects-F1C40F?logo=steam&logoColor=black&labelColor=2C3E50)](https://sbox.game)
 [![GitHub organization](https://img.shields.io/badge/GitHub-Dopamine--Sbox-181717?logo=github)](https://github.com/Dopamine-Sbox)

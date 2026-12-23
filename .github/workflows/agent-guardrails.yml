@@ -1,0 +1,129 @@
+name: Reusable Agent & Repo Guardrails
+
+on:
+  workflow_call:
+    inputs:
+      run_asset_name_check:
+        description: "Run Development/Scripts/check_asset_names.py if present"
+        type: boolean
+        default: true
+      test_projects:
+        description: "Space-separated list of pure C# .csproj test projects to run"
+        type: string
+        default: ""
+      max_non_lfs_mb:
+        description: "Warn/fail on newly added non-LFS files larger than this size in MB"
+        type: number
+        default: 50
+
+permissions:
+  contents: read
+
+jobs:
+  guardrails:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          fetch-depth: 0
+
+      - name: Determine changed files
+        id: changed
+        shell: bash
+        run: |
+          BASE="${{ github.event.pull_request.base.sha || github.event.before }}"
+          if [ -z "$BASE" ] || [ "$BASE" = "0000000000000000000000000000000000000000" ]; then
+            git ls-files > /tmp/changed_files.txt
+          else
+            git diff --name-only --diff-filter=AM "$BASE"...HEAD > /tmp/changed_files.txt || git ls-files > /tmp/changed_files.txt
+          fi
+          wc -l /tmp/changed_files.txt
+
+      - name: Block forbidden files & compiled s&box artifacts
+        shell: bash
+        run: |
+          FAIL=0
+          while IFS= read -r f; do
+            [ -z "$f" ] && continue
+            case "$f" in
+              .env|.env.*|*/.env|*/.env.*|secrets/*|*/secrets/*|*.pem|*.key|*_c|*_d)
+                if [ "$f" != ".env.example" ] && [[ "$f" != */.env.example ]]; then
+                  echo "::error file=$f::Forbidden secret or compiled artifact tracked in git: $f"
+                  FAIL=1
+                fi
+                ;;
+            esac
+          done < /tmp/changed_files.txt
+          exit $FAIL
+
+      - name: Scan changed text files for leaked secret patterns
+        shell: bash
+        run: |
+          python3 - <<'PY'
+          import pathlib, re, sys
+          RX = re.compile(
+              r'([MNO][A-Za-z0-9_-]{23,27}\.[A-Za-z0-9_-]{6}\.[A-Za-z0-9_-]{27,40})'
+              r'|(https?://(?:ptb\.|canary\.)?discord(?:app)?\.com/api/webhooks/\d{17,20}/[A-Za-z0-9_-]{20,})'
+              r'|\b(gh[pousr]_[A-Za-z0-9]{30,}|github_pat_[A-Za-z0-9_]{40,})\b'
+              r'|\b(ATTA[A-Za-z0-9]{30,})\b'
+              r'|\b(tskey-[A-Za-z0-9-]{20,})\b'
+              r'|\b(AKIA[0-9A-Z]{16})\b'
+              r'|(-----BEGIN (?:RSA |EC |OPENSSH |DSA |PGP )?PRIVATE KEY-----)'
+          )
+          bad = 0
+          for line in pathlib.Path('/tmp/changed_files.txt').read_text().splitlines():
+              p = pathlib.Path(line)
+              if not p.is_file() or p.stat().st_size > 2_000_000:
+                  continue
+              try:
+                  txt = p.read_text(encoding='utf-8')
+              except Exception:
+                  continue
+              if RX.search(txt):
+                  print(f"::error file={line}::Possible credential or secret pattern detected (redacted).")
+                  bad = 1
+          sys.exit(bad)
+          PY
+
+      - name: Check oversized non-LFS files
+        shell: bash
+        run: |
+          MAX_BYTES=$(( ${{ inputs.max_non_lfs_mb }} * 1024 * 1024 ))
+          FAIL=0
+          while IFS= read -r f; do
+            [ -f "$f" ] || continue
+            SIZE=$(stat -c%s "$f" 2>/dev/null || echo 0)
+            if [ "$SIZE" -gt "$MAX_BYTES" ]; then
+              if ! head -n 1 "$f" 2>/dev/null | grep -q '^version https://git-lfs.github.com/spec/v1'; then
+                echo "::error file=$f::Non-LFS file exceeds ${{ inputs.max_non_lfs_mb }} MB ($SIZE bytes). Track it via Git LFS."
+                FAIL=1
+              fi
+            fi
+          done < /tmp/changed_files.txt
+          exit $FAIL
+
+      - name: Run asset naming checker (if enabled & present)
+        if: ${{ inputs.run_asset_name_check }}
+        shell: bash
+        run: |
+          if [ -f Development/Scripts/check_asset_names.py ]; then
+            python3 Development/Scripts/check_asset_names.py
+          else
+            echo "No Development/Scripts/check_asset_names.py in this repo — skipping."
+          fi
+
+      - name: Setup .NET (if test_projects provided)
+        if: ${{ inputs.test_projects != '' }}
+        uses: actions/setup-dotnet@v4
+        with:
+          dotnet-version: |
+            9.0.x
+
+      - name: Run configured pure C# test projects
+        if: ${{ inputs.test_projects != '' }}
+        shell: bash
+        run: |
+          for proj in ${{ inputs.test_projects }}; do
+            echo "=== Running $proj ==="
+            dotnet run --project "$proj"
+          done
