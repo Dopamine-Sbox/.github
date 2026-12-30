@@ -1,0 +1,53 @@
+name: s&box verify (reusable)
+
+# Reusable: checkout + actions/sbox-verify on our s&box build box runner (self-hosted, label "sbox"; the engine is
+# installed there, nothing is downloaded). Only private repos may use the build box runners.
+#
+#   jobs:
+#     sbox:
+#       uses: Dopamine-Sbox/.github/.github/workflows/sbox-verify.yml@main
+#       with:
+#         maps: true
+#         scenes: "scenes/*.scene"
+on:
+  workflow_call:
+    inputs:
+      project:   { type: string,  default: "." }
+      compile:   { type: boolean, default: true }
+      csproj:    { type: string,  default: "" }
+      maps:      { type: boolean, default: false }
+      scenes:    { type: string,  default: "" }
+      all-scenes: { type: boolean, default: false }
+      strict:    { type: boolean, default: false }
+      engine:    { type: string,  default: "current" }
+      lfs:       { type: boolean, default: false, description: "Check out Git LFS files (needed by the map test when assets are in LFS)" }
+      timeout-minutes: { type: number, default: 45 }
+    outputs:
+      engine-build:
+        value: ${{ jobs.verify.outputs.engine-build }}
+
+permissions:
+  contents: read
+
+jobs:
+  verify:
+    runs-on: [self-hosted, sbox]
+    timeout-minutes: ${{ inputs.timeout-minutes }}
+    outputs:
+      engine-build: ${{ steps.v.outputs.engine-build }}
+    steps:
+      - uses: actions/checkout@v7
+        with:
+          fetch-depth: 1
+          lfs: ${{ inputs.lfs }}
+      - id: v
+        uses: Dopamine-Sbox/.github/actions/sbox-verify@main
+        with:
+          project: ${{ inputs.project }}
+          compile: ${{ inputs.compile }}
+          csproj: ${{ inputs.csproj }}
+          maps: ${{ inputs.maps }}
+          scenes: ${{ inputs.scenes }}
+          all-scenes: ${{ inputs.all-scenes }}
+          strict: ${{ inputs.strict }}
+          engine: ${{ inputs.engine }}
