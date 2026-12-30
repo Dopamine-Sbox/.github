@@ -1,0 +1,25 @@
+name: Guardrails self-test
+
+# Runs this repo's own agent-guardrails.yml (from the PR branch) in both modes against this repo,
+# so a change to the shared workflow is tested before it reaches the repos that call @main.
+on:
+  pull_request:
+    paths:
+      - ".github/workflows/agent-guardrails.yml"
+      - ".github/workflows/guardrails-selftest.yml"
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+jobs:
+  default-mode:
+    uses: ./.github/workflows/agent-guardrails.yml
+
+  light-mode:
+    uses: ./.github/workflows/agent-guardrails.yml
+    with:
+      light: true
+      json_extensions: ".json"
+      binary_outside_lfs: warn
+      forbidden_name_regex: "this-name-is-never-used-in-a-path"

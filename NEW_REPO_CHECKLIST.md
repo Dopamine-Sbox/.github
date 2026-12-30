@@ -10,6 +10,9 @@ Every new repository created under **Dopamine Interactive (`Dopamine-Sbox`)** sh
 - [ ] `HANDOFF.md` — active handoff status for multi-machine / multi-agent work.
 - [ ] `.github/CODEOWNERS` — concrete owners/teams for code, assets, and workflows.
 - [ ] `.github/workflows/guardrails.yml` — calls `Dopamine-Sbox/.github/.github/workflows/agent-guardrails.yml@main`.
+  - Big repo (hundreds of MB of assets)? Pass `light: true` so a run downloads only the changed files.
+    Optional checks: `json_extensions` (e.g. `".json .scene .prefab .sbproj .sound"`), `binary_outside_lfs: warn|fail`,
+    `forbidden_name_regex` + `forbidden_name_mode: warn|fail`. Every input is described at the top of `agent-guardrails.yml`.
 - [ ] `.gitignore` (standard s&box baseline below).
 - [ ] `.gitattributes` (Git LFS baseline below).
 - [ ] `RELEASE.md` — dedicated server packaging & launch verification steps.
