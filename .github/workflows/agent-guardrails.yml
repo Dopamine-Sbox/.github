@@ -1,5 +1,13 @@
 name: Reusable Agent & Repo Guardrails
 
+# Callers: `uses: Dopamine-Sbox/.github/.github/workflows/agent-guardrails.yml@main`
+#
+# Default mode (light: false) works as it always has: a full-history checkout and a git diff
+# of base...HEAD. Light mode (light: true) is for big repos: it asks the GitHub API for the
+# merge base, fetches only commits and trees (no file contents) for the diff, then checks out
+# only the changed files. A 2 GB repo then downloads a few MB per run instead of everything.
+# Every new input below defaults to "off", so existing callers see no change.
+
 on:
   workflow_call:
     inputs:
@@ -15,6 +23,38 @@ on:
         description: "Warn/fail on newly added non-LFS files larger than this size in MB"
         type: number
         default: 50
+      light:
+        description: "Big-repo mode: blob-less, depth-1, sparse checkout of only the changed files (no full history download)"
+        type: boolean
+        default: false
+      light_extra_paths:
+        description: "Light mode only: extra paths (space-separated, e.g. 'Code Tests') to check out besides the changed files"
+        type: string
+        default: ""
+      json_extensions:
+        description: "Space-separated file extensions to parse as JSON when changed (e.g. '.json .scene .prefab .sbproj'). Empty = off"
+        type: string
+        default: ""
+      binary_outside_lfs:
+        description: "'off', 'warn' or 'fail' when a changed binary asset is a plain git file instead of a Git LFS pointer"
+        type: string
+        default: "off"
+      binary_extensions:
+        description: "Extensions treated as binary assets by binary_outside_lfs"
+        type: string
+        default: ".fbx .obj .blend .png .tga .tif .tiff .psd .exr .hdr .jpg .jpeg .dds .wav .mp3 .ogg .flac .mp4 .mov .webm .ttf .otf .zip .7z .dll .exe .pdb"
+      forbidden_name_regex:
+        description: "Case-insensitive Python regex; changed paths that match it are reported. Empty = off"
+        type: string
+        default: ""
+      forbidden_name_mode:
+        description: "'warn' or 'fail' for forbidden_name_regex matches"
+        type: string
+        default: "warn"
+      dotnet_version:
+        description: "dotnet-version for actions/setup-dotnet (only used when test_projects is set)"
+        type: string
+        default: "9.0.x"
 
 permissions:
   contents: read
@@ -22,24 +62,135 @@ permissions:
 jobs:
   guardrails:
     runs-on: ubuntu-latest
+    timeout-minutes: 20
     steps:
-      - uses: actions/checkout@v4
+      # ---------------------------------------------------------------- default mode
+      - name: Checkout (full history)
+        if: ${{ !inputs.light }}
+        uses: actions/checkout@v7
         with:
           fetch-depth: 0
 
       - name: Determine changed files
+        if: ${{ !inputs.light }}
         id: changed
         shell: bash
+        env:
+          DEFAULT_BRANCH: ${{ github.event.repository.default_branch }}
         run: |
           BASE="${{ github.event.pull_request.base.sha || github.event.before }}"
+          : > /tmp/changed_is_full_list
           if [ -z "$BASE" ] || [ "$BASE" = "0000000000000000000000000000000000000000" ]; then
-            git ls-files > /tmp/changed_files.txt
+            # New branch, first push or manual run: compare with the default branch instead of
+            # listing every file in the repo.
+            BASE="$(git merge-base "origin/${DEFAULT_BRANCH}" HEAD 2>/dev/null || true)"
+          fi
+          if [ -n "$BASE" ] && git diff -z --name-only --diff-filter=AM "$BASE"...HEAD > /tmp/changed_z; then
+            tr '\0' '\n' < /tmp/changed_z > /tmp/changed_files.txt
+            git diff -z --name-only --diff-filter=A "$BASE"...HEAD | tr '\0' '\n' > /tmp/added_files.txt
           else
-            git diff --name-only --diff-filter=AM "$BASE"...HEAD > /tmp/changed_files.txt || git ls-files > /tmp/changed_files.txt
+            echo "::warning::Could not work out a diff base; checking every tracked file (size limits only warn in this case)."
+            git ls-files > /tmp/changed_files.txt
+            cp /tmp/changed_files.txt /tmp/added_files.txt
+            echo 1 > /tmp/changed_is_full_list
           fi
           wc -l /tmp/changed_files.txt
 
+      # ---------------------------------------------------------------- light mode
+      - name: Find merge base (light)
+        if: ${{ inputs.light }}
+        id: range
+        shell: bash
+        env:
+          GH_TOKEN: ${{ github.token }}
+          HEAD_SHA: ${{ github.event.pull_request.head.sha || github.sha }}
+          BASE_IN: ${{ github.event.pull_request.base.sha || github.event.before }}
+          DEFAULT_BRANCH: ${{ github.event.repository.default_branch }}
+        run: |
+          BASE="$BASE_IN"
+          if [ -z "$BASE" ] || [ "$BASE" = "0000000000000000000000000000000000000000" ]; then
+            BASE="$DEFAULT_BRANCH"
+          fi
+          MB=""
+          if ! MB="$(gh api "repos/${GITHUB_REPOSITORY}/compare/${BASE}...${HEAD_SHA}?per_page=1" --jq '.merge_base_commit.sha' 2>/tmp/compare_err)"; then
+            echo "::warning::Compare API failed, will fall back to a blob-less history fetch: $(head -c 300 /tmp/compare_err)"
+            MB=""
+          fi
+          echo "head=$HEAD_SHA" >> "$GITHUB_OUTPUT"
+          echo "base=$BASE" >> "$GITHUB_OUTPUT"
+          echo "merge_base=$MB" >> "$GITHUB_OUTPUT"
+          echo "base=$BASE head=$HEAD_SHA merge_base=${MB:-unknown}"
+
+      - name: Checkout (light, no file contents yet)
+        if: ${{ inputs.light }}
+        uses: actions/checkout@v7
+        with:
+          ref: ${{ steps.range.outputs.head }}
+          fetch-depth: 1
+          filter: blob:none
+          sparse-checkout: |
+            /.gitattributes
+          sparse-checkout-cone-mode: false
+          lfs: false
+
+      - name: Determine changed files and check them out (light)
+        if: ${{ inputs.light }}
+        id: lightfiles
+        shell: bash
+        env:
+          GIT_LFS_SKIP_SMUDGE: "1"
+          MB: ${{ steps.range.outputs.merge_base }}
+          BASE: ${{ steps.range.outputs.base }}
+          EXTRA_PATHS: ${{ inputs.light_extra_paths }}
+          ASSET_CHECK: ${{ inputs.run_asset_name_check }}
+        run: |
+          set -euo pipefail
+          : > /tmp/changed_is_full_list
+          if [ -n "$MB" ] && git fetch --no-tags --quiet --depth=1 --filter=blob:none origin "$MB"; then
+            :
+          else
+            echo "::notice::Fetching commit history without file contents to find the merge base."
+            git fetch --no-tags --quiet --filter=blob:none --unshallow origin "$BASE"
+            MB="$(git merge-base FETCH_HEAD HEAD)"
+          fi
+          if [ -z "$MB" ]; then
+            echo "::error::Could not determine the changed files (no merge base). Refusing to guess."
+            exit 1
+          fi
+          # --no-renames keeps this a pure tree comparison (rename detection would download blobs).
+          git diff -z --name-only --no-renames --diff-filter=AMT "$MB" HEAD | tr '\0' '\n' > /tmp/changed_files.txt
+          git diff -z --name-only --no-renames --diff-filter=A "$MB" HEAD | tr '\0' '\n' > /tmp/added_files.txt
+          echo "Changed files: $(grep -c . /tmp/changed_files.txt || true) (added: $(grep -c . /tmp/added_files.txt || true)) since ${MB:0:12}"
+
+          python3 - <<'PY' > /tmp/sparse_patterns.txt
+          import os
+          def esc(p):
+              out = ''.join('\\' + c if c in '\\*?[' else c for c in p)
+              stripped = out.rstrip(' ')
+              return stripped + '\\ ' * (len(out) - len(stripped))
+          paths = [l for l in open('/tmp/changed_files.txt', encoding='utf-8', errors='surrogateescape').read().split('\n') if l]
+          paths += os.environ.get('EXTRA_PATHS', '').split()
+          if os.environ.get('ASSET_CHECK') == 'true':
+              paths.append('Development/Scripts')
+          print('.gitattributes')
+          for p in paths:
+              print('/' + esc(p.strip('/')))
+          PY
+          git sparse-checkout set --no-cone --stdin < /tmp/sparse_patterns.txt
+          echo "Files in the working tree: $(git ls-files -t | grep -vc '^S' || true)"
+
+      # ---------------------------------------------------------------- checks
+      - name: Summary of changed files
+        if: ${{ !cancelled() && (steps.changed.outcome == 'success' || steps.lightfiles.outcome == 'success') }}
+        shell: bash
+        run: |
+          {
+            echo "### Guardrails (${{ inputs.light && 'light' || 'full' }} mode)"
+            echo "Changed files checked: $(grep -c . /tmp/changed_files.txt || true)"
+          } >> "$GITHUB_STEP_SUMMARY"
+
       - name: Block forbidden files & compiled s&box artifacts
+        if: ${{ !cancelled() && (steps.changed.outcome == 'success' || steps.lightfiles.outcome == 'success') }}
         shell: bash
         run: |
           FAIL=0
@@ -57,6 +208,7 @@ jobs:
           exit $FAIL
 
       - name: Scan changed text files for leaked secret patterns
+        if: ${{ !cancelled() && (steps.changed.outcome == 'success' || steps.lightfiles.outcome == 'success') }}
         shell: bash
         run: |
           python3 - <<'PY'
@@ -86,24 +238,112 @@ jobs:
           PY
 
       - name: Check oversized non-LFS files
+        if: ${{ !cancelled() && (steps.changed.outcome == 'success' || steps.lightfiles.outcome == 'success') }}
         shell: bash
         run: |
           MAX_BYTES=$(( ${{ inputs.max_non_lfs_mb }} * 1024 * 1024 ))
+          LEVEL=error
+          if [ -s /tmp/changed_is_full_list ]; then LEVEL=warning; fi
           FAIL=0
           while IFS= read -r f; do
             [ -f "$f" ] || continue
             SIZE=$(stat -c%s "$f" 2>/dev/null || echo 0)
             if [ "$SIZE" -gt "$MAX_BYTES" ]; then
               if ! head -n 1 "$f" 2>/dev/null | grep -q '^version https://git-lfs.github.com/spec/v1'; then
-                echo "::error file=$f::Non-LFS file exceeds ${{ inputs.max_non_lfs_mb }} MB ($SIZE bytes). Track it via Git LFS."
-                FAIL=1
+                echo "::${LEVEL} file=$f::Non-LFS file exceeds ${{ inputs.max_non_lfs_mb }} MB ($SIZE bytes). Track it via Git LFS."
+                if [ "$LEVEL" = error ]; then FAIL=1; fi
               fi
             fi
           done < /tmp/changed_files.txt
           exit $FAIL
 
+      - name: Validate JSON in changed files
+        if: ${{ !cancelled() && (steps.changed.outcome == 'success' || steps.lightfiles.outcome == 'success') && inputs.json_extensions != '' }}
+        shell: bash
+        env:
+          JSON_EXTS: ${{ inputs.json_extensions }}
+        run: |
+          python3 - <<'PY'
+          import json, os, pathlib, sys
+          exts = {('.' + e.lstrip('.')).lower() for e in os.environ['JSON_EXTS'].split()}
+          bad = checked = 0
+          for line in pathlib.Path('/tmp/changed_files.txt').read_text().splitlines():
+              p = pathlib.Path(line)
+              if p.suffix.lower() not in exts or not p.is_file():
+                  continue
+              raw = p.read_bytes()
+              if raw.startswith(b'version https://git-lfs.github.com/spec/v1'):
+                  continue
+              checked += 1
+              try:
+                  json.loads(raw.decode('utf-8-sig'))
+              except json.JSONDecodeError as e:
+                  print(f"::error file={line},line={e.lineno},col={e.colno}::Invalid JSON: {e.msg}")
+                  bad += 1
+              except UnicodeDecodeError as e:
+                  print(f"::error file={line}::Not valid UTF-8: {e.reason}")
+                  bad += 1
+          print(f"JSON files checked: {checked}, invalid: {bad}")
+          sys.exit(1 if bad else 0)
+          PY
+
+      - name: Binary assets outside Git LFS
+        if: ${{ !cancelled() && (steps.changed.outcome == 'success' || steps.lightfiles.outcome == 'success') && (inputs.binary_outside_lfs == 'warn' || inputs.binary_outside_lfs == 'fail') }}
+        shell: bash
+        env:
+          MODE: ${{ inputs.binary_outside_lfs }}
+          BIN_EXTS: ${{ inputs.binary_extensions }}
+        run: |
+          python3 - <<'PY'
+          import os, pathlib, sys
+          mode = os.environ['MODE']
+          level = 'error' if mode == 'fail' else 'warning'
+          exts = {('.' + e.lstrip('.')).lower() for e in os.environ['BIN_EXTS'].split()}
+          added = set(pathlib.Path('/tmp/added_files.txt').read_text().splitlines())
+          hits = []
+          for line in pathlib.Path('/tmp/changed_files.txt').read_text().splitlines():
+              p = pathlib.Path(line)
+              if p.suffix.lower() not in exts or not p.is_file():
+                  continue
+              with p.open('rb') as fh:
+                  if fh.read(40).startswith(b'version https://git-lfs.github.com/spec/v1'):
+                      continue
+              mb = p.stat().st_size / 1048576
+              kind = 'added' if line in added else 'changed'
+              hits.append((line, mb, kind))
+              print(f"::{level} file={line}::Binary asset {kind} outside Git LFS ({mb:.1f} MB). Every version stays in git history forever.")
+          total = sum(h[1] for h in hits)
+          with open(os.environ['GITHUB_STEP_SUMMARY'], 'a') as s:
+              s.write(f"\n**Binary assets outside Git LFS:** {len(hits)} file(s), {total:.1f} MB ({mode})\n")
+              for path, mb, kind in sorted(hits, key=lambda h: -h[1])[:50]:
+                  s.write(f"- `{path}` {mb:.1f} MB ({kind})\n")
+          print(f"{len(hits)} binary file(s) outside LFS, {total:.1f} MB")
+          sys.exit(1 if hits and mode == 'fail' else 0)
+          PY
+
+      - name: Forbidden names in changed paths
+        if: ${{ !cancelled() && (steps.changed.outcome == 'success' || steps.lightfiles.outcome == 'success') && inputs.forbidden_name_regex != '' }}
+        shell: bash
+        env:
+          NAME_RX: ${{ inputs.forbidden_name_regex }}
+          MODE: ${{ inputs.forbidden_name_mode }}
+        run: |
+          python3 - <<'PY'
+          import os, pathlib, re, sys
+          rx = re.compile(os.environ['NAME_RX'], re.IGNORECASE)
+          level = 'error' if os.environ.get('MODE') == 'fail' else 'warning'
+          hits = 0
+          for line in pathlib.Path('/tmp/changed_files.txt').read_text().splitlines():
+              m = rx.search(line)
+              if m:
+                  hits += 1
+                  print(f"::{level} file={line}::Path contains a forbidden name ('{m.group(0)}'). Use an original name.")
+          print(f"{hits} path(s) matched")
+          sys.exit(1 if hits and level == 'error' else 0)
+          PY
+
       - name: Run asset naming checker (if enabled & present)
-        if: ${{ inputs.run_asset_name_check }}
+        if: ${{ !cancelled() && (steps.changed.outcome == 'success' || steps.lightfiles.outcome == 'success') && inputs.run_asset_name_check }}
         shell: bash
         run: |
           if [ -f Development/Scripts/check_asset_names.py ]; then
@@ -114,10 +354,9 @@ jobs:
 
       - name: Setup .NET (if test_projects provided)
         if: ${{ inputs.test_projects != '' }}
-        uses: actions/setup-dotnet@v4
+        uses: actions/setup-dotnet@v6
         with:
-          dotnet-version: |
-            9.0.x
+          dotnet-version: ${{ inputs.dotnet_version }}
 
       - name: Run configured pure C# test projects
         if: ${{ inputs.test_projects != '' }}
