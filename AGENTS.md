@@ -29,3 +29,7 @@ Applies to every AI coding agent (Claude Code, Codex, Cursor, Antigravity, Copil
   2. Exact verification commands run and their real results
   3. Any uncommitted local files or blockers
   4. The exact next step
+
+## 5. Releases & Deploys
+- **Agents deploy, release or roll back only with Rome's yes for that deploy** (a yes for merging or for an earlier deploy is not one).
+- Per repo: what triggers a deploy, who may trigger it, how to roll back: [RELEASES_AND_DEPLOYS.md](RELEASES_AND_DEPLOYS.md). A repo that starts deploying something adds its row there.
