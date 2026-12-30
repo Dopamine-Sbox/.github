@@ -1,0 +1,126 @@
+name: s&box verify
+description: >-
+  Compile an s&box project against the real s&box API and (optionally) boot the dedicated server and load its
+  scenes. Needs our s&box build box runner (runs-on: [self-hosted, sbox]): the engine is installed there already,
+  so nothing is downloaded.
+
+inputs:
+  project:
+    description: Project folder (the one with the .sbproj), relative to the workspace.
+    default: "."
+  compile:
+    description: Compile Code/ (C# and Razor) against the s&box API.
+    default: "true"
+  csproj:
+    description: >-
+      Compile-only csproj, relative to the project. Default: Tools/ci/sbox_compile/*.csproj if there is one,
+      otherwise one is generated from the .sbproj (Code/ plus Libraries/*/Code/).
+    default: ""
+  maps:
+    description: Boot the dedicated server with the project and wait for the startup scene to load.
+    default: "false"
+  scenes:
+    description: More scenes to load after boot, paths under Assets/ or globs, space separated (e.g. "scenes/*.scene").
+    default: ""
+  all-scenes:
+    description: Load every .scene under Assets/.
+    default: "false"
+  strict:
+    description: Also fail the map test when exceptions are logged.
+    default: "false"
+  engine:
+    description: Installed s&box build to use, "current" or "previous" (rollback).
+    default: "current"
+
+outputs:
+  engine-build:
+    description: s&box build id the checks ran against.
+    value: ${{ steps.engine.outputs.build }}
+  compile-seconds:
+    description: Compile time in seconds.
+    value: ${{ steps.compile.outputs.seconds }}
+  maptest-json:
+    description: Path of the map-test result (JSON).
+    value: ${{ steps.maps.outputs.json }}
+
+runs:
+  using: composite
+  steps:
+    - name: s&box engine on this runner
+      id: engine
+      shell: bash
+      env:
+        ENGINE: ${{ inputs.engine }}
+      run: |
+        if ! command -v sbox-compile >/dev/null || [ ! -d /sbox/engine ]; then
+          echo "::error::sbox-verify needs the s&box build box runner: runs-on: [self-hosted, sbox]"; exit 2; fi
+        case "$ENGINE" in current|previous) ;; *) echo "::error::engine must be current or previous"; exit 2;; esac
+        # pin the build for the whole job (an engine update may swap "current" meanwhile)
+        dir=$(readlink -f "/sbox/engine/$ENGINE")
+        build=$(grep -oE '"buildid"[[:space:]]+"[0-9]+"' "$dir/steamapps/appmanifest_1892930.acf" | grep -oE '[0-9]+')
+        echo "SBOX_ENGINE=$dir" >> "$GITHUB_ENV"
+        echo "build=$build" >> "$GITHUB_OUTPUT"
+        echo "s&box build $build ($ENGINE)"
+
+    - name: Compile against the s&box API
+      id: compile
+      if: inputs.compile == 'true'
+      shell: bash
+      working-directory: ${{ inputs.project }}
+      env:
+        CSPROJ: ${{ inputs.csproj }}
+        SBOX_COMPILE_LOG: ${{ runner.temp }}/sbox-compile.log
+      run: |
+        set +e
+        sbox-compile . ${CSPROJ:+--csproj "$CSPROJ"} | tee "$RUNNER_TEMP/sbox-compile.out"
+        rc=${PIPESTATUS[0]}
+        set -e
+        root=$(pwd -P)
+        # annotations: file(line,col): error CS1234: message [project]
+        python3 - "$SBOX_COMPILE_LOG" "$root" "$GITHUB_WORKSPACE" <<'EOF'
+        import os, re, sys
+        log, root, ws = sys.argv[1:4]
+        seen, warn = set(), 0
+        rx = re.compile(r'^\s*(/[^(]+)\((\d+),(\d+)\): (error|warning) ([A-Z]+\d+): (.*?)(?: \[[^\]]*\])?$')
+        for line in open(log, errors='replace') if os.path.exists(log) else []:
+            m = rx.match(line.rstrip())
+            if not m or m.group(0) in seen: continue
+            seen.add(m.group(0)); f, l, c, kind, code, msg = m.groups()
+            if kind == 'warning':
+                warn += 1
+                if warn > 20: continue
+            print(f'::{kind} file={os.path.relpath(f, ws)},line={l},col={c}::{code}: {msg}')
+        EOF
+        summary=$(grep '^sbox-compile: \(OK\|FAILED\)' "$RUNNER_TEMP/sbox-compile.out" | tail -1)
+        secs=$(sed -nE 's/.*seconds=([0-9]+).*/\1/p' <<<"$summary")
+        echo "seconds=${secs:-0}" >> "$GITHUB_OUTPUT"
+        { echo "### s&box compile: $([ $rc = 0 ] && echo passed || echo FAILED)"; echo; echo "\`$summary\`"; echo; } >> "$GITHUB_STEP_SUMMARY"
+        exit $rc
+
+    - name: Map-load test (dedicated server)
+      id: maps
+      if: inputs.maps == 'true'
+      shell: bash
+      working-directory: ${{ inputs.project }}
+      env:
+        SCENES: ${{ inputs.scenes }}
+        ALL: ${{ inputs.all-scenes }}
+        STRICT: ${{ inputs.strict }}
+      run: |
+        args=(--json "$RUNNER_TEMP/maptest.json" --log "$RUNNER_TEMP/sbox-server.log")
+        [ -n "$SCENES" ] && args+=(--scenes "$SCENES")
+        [ "$ALL" = true ] && args+=(--all)
+        [ "$STRICT" = true ] && args+=(--strict)
+        echo "json=$RUNNER_TEMP/maptest.json" >> "$GITHUB_OUTPUT"
+        sbox-maptest . "${args[@]}"
+
+    - name: Keep the server log
+      if: always() && inputs.maps == 'true' && steps.maps.outcome != 'skipped'
+      uses: actions/upload-artifact@v7
+      with:
+        name: sbox-maptest-${{ github.run_attempt }}
+        path: |
+          ${{ runner.temp }}/sbox-server.log
+          ${{ runner.temp }}/maptest.json
+        retention-days: 5
+        if-no-files-found: ignore
