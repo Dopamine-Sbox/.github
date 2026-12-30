@@ -67,7 +67,7 @@ jobs:
       # ---------------------------------------------------------------- default mode
       - name: Checkout (full history)
         if: ${{ !inputs.light }}
-        uses: actions/checkout@v4
+        uses: actions/checkout@v7
         with:
           fetch-depth: 0
 
@@ -123,7 +123,7 @@ jobs:
 
       - name: Checkout (light, no file contents yet)
         if: ${{ inputs.light }}
-        uses: actions/checkout@v4
+        uses: actions/checkout@v7
         with:
           ref: ${{ steps.range.outputs.head }}
           fetch-depth: 1
@@ -135,6 +135,7 @@ jobs:
 
       - name: Determine changed files and check them out (light)
         if: ${{ inputs.light }}
+        id: lightfiles
         shell: bash
         env:
           GIT_LFS_SKIP_SMUDGE: "1"
@@ -180,6 +181,7 @@ jobs:
 
       # ---------------------------------------------------------------- checks
       - name: Summary of changed files
+        if: ${{ !cancelled() && (steps.changed.outcome == 'success' || steps.lightfiles.outcome == 'success') }}
         shell: bash
         run: |
           {
@@ -188,6 +190,7 @@ jobs:
           } >> "$GITHUB_STEP_SUMMARY"
 
       - name: Block forbidden files & compiled s&box artifacts
+        if: ${{ !cancelled() && (steps.changed.outcome == 'success' || steps.lightfiles.outcome == 'success') }}
         shell: bash
         run: |
           FAIL=0
@@ -205,6 +208,7 @@ jobs:
           exit $FAIL
 
       - name: Scan changed text files for leaked secret patterns
+        if: ${{ !cancelled() && (steps.changed.outcome == 'success' || steps.lightfiles.outcome == 'success') }}
         shell: bash
         run: |
           python3 - <<'PY'
@@ -234,6 +238,7 @@ jobs:
           PY
 
       - name: Check oversized non-LFS files
+        if: ${{ !cancelled() && (steps.changed.outcome == 'success' || steps.lightfiles.outcome == 'success') }}
         shell: bash
         run: |
           MAX_BYTES=$(( ${{ inputs.max_non_lfs_mb }} * 1024 * 1024 ))
@@ -253,7 +258,7 @@ jobs:
           exit $FAIL
 
       - name: Validate JSON in changed files
-        if: ${{ inputs.json_extensions != '' }}
+        if: ${{ !cancelled() && (steps.changed.outcome == 'success' || steps.lightfiles.outcome == 'success') && inputs.json_extensions != '' }}
         shell: bash
         env:
           JSON_EXTS: ${{ inputs.json_extensions }}
@@ -283,7 +288,7 @@ jobs:
           PY
 
       - name: Binary assets outside Git LFS
-        if: ${{ inputs.binary_outside_lfs == 'warn' || inputs.binary_outside_lfs == 'fail' }}
+        if: ${{ !cancelled() && (steps.changed.outcome == 'success' || steps.lightfiles.outcome == 'success') && (inputs.binary_outside_lfs == 'warn' || inputs.binary_outside_lfs == 'fail') }}
         shell: bash
         env:
           MODE: ${{ inputs.binary_outside_lfs }}
@@ -317,7 +322,7 @@ jobs:
           PY
 
       - name: Forbidden names in changed paths
-        if: ${{ inputs.forbidden_name_regex != '' }}
+        if: ${{ !cancelled() && (steps.changed.outcome == 'success' || steps.lightfiles.outcome == 'success') && inputs.forbidden_name_regex != '' }}
         shell: bash
         env:
           NAME_RX: ${{ inputs.forbidden_name_regex }}
@@ -338,7 +343,7 @@ jobs:
           PY
 
       - name: Run asset naming checker (if enabled & present)
-        if: ${{ inputs.run_asset_name_check }}
+        if: ${{ !cancelled() && (steps.changed.outcome == 'success' || steps.lightfiles.outcome == 'success') && inputs.run_asset_name_check }}
         shell: bash
         run: |
           if [ -f Development/Scripts/check_asset_names.py ]; then
@@ -349,7 +354,7 @@ jobs:
 
       - name: Setup .NET (if test_projects provided)
         if: ${{ inputs.test_projects != '' }}
-        uses: actions/setup-dotnet@v4
+        uses: actions/setup-dotnet@v6
         with:
           dotnet-version: ${{ inputs.dotnet_version }}
 
