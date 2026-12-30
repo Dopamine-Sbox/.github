@@ -1,0 +1,29 @@
+# Dependency updates come once a month: one pull request per kind of package for the small ones
+# (patch and minor) and a separate one for big jumps (major versions), which need a person.
+# Security fixes come as soon as there is one, also bundled.
+# Small updates and security fixes are merged by .github/workflows/dependabot-automerge.yml once CI has passed.
+version: 2
+updates:
+  - package-ecosystem: github-actions
+    directory: /
+    schedule:
+      interval: monthly
+    open-pull-requests-limit: 3
+    groups:
+      small-updates:
+        applies-to: version-updates
+        patterns:
+          - "*"
+        update-types:
+          - minor
+          - patch
+      big-updates:
+        applies-to: version-updates
+        patterns:
+          - "*"
+        update-types:
+          - major
+      security:
+        applies-to: security-updates
+        patterns:
+          - "*"
