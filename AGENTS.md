@@ -6,7 +6,7 @@ Applies to every AI coding agent (Claude Code, Codex, Cursor, Antigravity, Copil
 - **One agent per branch:** Never let two agents push to the same branch simultaneously.
 - **PRs into `main`:** Land cross-system features, shared libraries, and multi-agent work via Pull Request into `main` so CI guardrails and review checks run first.
 - **No silent pushes or destructive ops:** Never push, force-push, delete branches/repos, or deploy to live infrastructure without explicit human confirmation.
-- **Keep commits clean:** Plain, honest messages; never add AI co-author trailers.
+- **Keep commits clean:** Plain, honest messages. Agent-made commits end with the `Co-Authored-By:` and `Claude-Session:` trailers so it stays clear which changes an agent made and how (Rome, 30 Dec 2026).
 
 ## 2. Two-Tier s&box Workflow (Cut Heavy Editor Overhead)
 1. **Tier 1 — Headless First (90% of work, ~0 GPU):**
