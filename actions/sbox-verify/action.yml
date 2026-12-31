@@ -1,6 +1,7 @@
 name: s&box verify
 description: >-
-  Compile an s&box project against the real s&box API and (optionally) boot the dedicated server and load its
+  Compile an s&box project against the real s&box API, run s&box's own code access check (the "Prohibited API"
+  whitelist the engine applies when it loads game code), and optionally boot the dedicated server and load its
   scenes. Needs our s&box build box runner (runs-on: [self-hosted, sbox]): the engine is installed there already,
   so nothing is downloaded.
 
@@ -9,13 +10,18 @@ inputs:
     description: Project folder (the one with the .sbproj), relative to the workspace.
     default: "."
   compile:
-    description: Compile Code/ (C# and Razor) against the s&box API.
+    description: Compile Code/ (C# and Razor) against the s&box API, then run the access check.
     default: "true"
   csproj:
     description: >-
       Compile-only csproj, relative to the project. Default: Tools/ci/sbox_compile/*.csproj if there is one,
       otherwise one is generated from the .sbproj (Code/ plus Libraries/*/Code/).
     default: ""
+  access:
+    description: >-
+      s&box access check (engine's own whitelist, ~5 s for a PR's files, ~20 s for a whole game):
+      auto (pull requests: only the files the PR changes; otherwise everything) | full | off.
+    default: "auto"
   maps:
     description: Boot the dedicated server with the project and wait for the startup scene to load.
     default: "false"
@@ -29,8 +35,17 @@ inputs:
     description: Also fail the map test when exceptions are logged.
     default: "false"
   engine:
-    description: Installed s&box build to use, "current" or "previous" (rollback).
+    description: Installed s&box build to use, "current", "previous" (rollback) or "staging" (staging branch, if installed).
     default: "current"
+  cache:
+    description: Skip the msbuild compile when this exact code already compiled on this s&box build (GitHub cache; the access check always runs).
+    default: "true"
+  comment:
+    description: >-
+      Pull requests: post the compile/access result as one comment that is updated on every run.
+      off | failures (create it on a failure, update it later; never a new comment for a green run) | always.
+      Needs "pull-requests: write" in the calling workflow.
+    default: "off"
 
 outputs:
   engine-build:
@@ -54,48 +69,146 @@ runs:
       run: |
         if ! command -v sbox-compile >/dev/null || [ ! -d /sbox/engine ]; then
           echo "::error::sbox-verify needs the s&box build box runner: runs-on: [self-hosted, sbox]"; exit 2; fi
-        case "$ENGINE" in current|previous) ;; *) echo "::error::engine must be current or previous"; exit 2;; esac
+        case "$ENGINE" in
+          current|previous) link=/sbox/engine/$ENGINE ;;
+          staging) link=/sbox/engine-staging/current ;;
+          *) echo "::error::engine must be current, previous or staging"; exit 2 ;;
+        esac
+        [ -e "$link" ] || { echo "::error::no $ENGINE s&box build installed on this runner"; exit 2; }
         # pin the build for the whole job (an engine update may swap "current" meanwhile)
-        dir=$(readlink -f "/sbox/engine/$ENGINE")
+        dir=$(readlink -f "$link")
         build=$(grep -oE '"buildid"[[:space:]]+"[0-9]+"' "$dir/steamapps/appmanifest_1892930.acf" | grep -oE '[0-9]+')
         echo "SBOX_ENGINE=$dir" >> "$GITHUB_ENV"
         echo "build=$build" >> "$GITHUB_OUTPUT"
         echo "s&box build $build ($ENGINE)"
 
-    - name: Compile against the s&box API
+    # result cache: this exact code (Code/, .sbproj, compile csproj) already compiled on this exact s&box build ->
+    # skip the msbuild compile (~25 s); the access check still runs
+    - name: Compile cache
+      id: cache
+      if: inputs.compile == 'true' && inputs.cache == 'true'
+      uses: actions/cache/restore@v5
+      with:
+        path: ${{ runner.temp }}/sbox-compile-ok
+        key: sbox-compile-ok-${{ steps.engine.outputs.build }}-${{ hashFiles(format('{0}/Code/**', inputs.project), format('{0}/*.sbproj', inputs.project), format('{0}/Tools/ci/sbox_compile/**', inputs.project), format('{0}/Libraries/*/Code/**', inputs.project)) }}
+        lookup-only: true
+
+    - name: Compile and access check against the s&box API
       id: compile
       if: inputs.compile == 'true'
       shell: bash
       working-directory: ${{ inputs.project }}
       env:
+        CACHE_HIT: ${{ steps.cache.outputs.cache-hit }}
+        ENGINE_BUILD: ${{ steps.engine.outputs.build }}
         CSPROJ: ${{ inputs.csproj }}
+        ACCESS: ${{ inputs.access }}
+        COMMENT: ${{ inputs.comment }}
         SBOX_COMPILE_LOG: ${{ runner.temp }}/sbox-compile.log
+        SBOX_ACCESS_JSON: ${{ runner.temp }}/sbox-access.json
+        GH_TOKEN: ${{ github.token }}
+        EVENT: ${{ github.event_name }}
+        PR: ${{ github.event.pull_request.number }}
+        API: ${{ github.api_url }}/repos/${{ github.repository }}
+        RUN_URL: ${{ github.server_url }}/${{ github.repository }}/actions/runs/${{ github.run_id }}
       run: |
-        set +e
-        sbox-compile . ${CSPROJ:+--csproj "$CSPROJ"} | tee "$RUNNER_TEMP/sbox-compile.out"
-        rc=${PIPESTATUS[0]}
-        set -e
-        root=$(pwd -P)
-        # annotations: file(line,col): error CS1234: message [project]
-        python3 - "$SBOX_COMPILE_LOG" "$root" "$GITHUB_WORKSPACE" <<'EOF'
-        import os, re, sys
-        log, root, ws = sys.argv[1:4]
-        seen, warn = set(), 0
-        rx = re.compile(r'^\s*(/[^(]+)\((\d+),(\d+)\): (error|warning) ([A-Z]+\d+): (.*?)(?: \[[^\]]*\])?$')
-        for line in open(log, errors='replace') if os.path.exists(log) else []:
-            m = rx.match(line.rstrip())
-            if not m or m.group(0) in seen: continue
-            seen.add(m.group(0)); f, l, c, kind, code, msg = m.groups()
-            if kind == 'warning':
-                warn += 1
-                if warn > 20: continue
-            print(f'::{kind} file={os.path.relpath(f, ws)},line={l},col={c}::{code}: {msg}')
+        root=$(pwd -P); rel=$(realpath --relative-to="$GITHUB_WORKSPACE" "$root")
+        mode=full
+        case "$ACCESS" in
+          off) mode=off ;;
+          full) mode=full ;;
+          auto)
+            if [ "$EVENT" = pull_request ] && [ -n "$PR" ]; then
+              # the PR's changed .cs/.razor files under this project; any failure -> check everything
+              if python3 - "$rel" > "$RUNNER_TEMP/changed.txt" <<'EOF'
+        import json, os, sys, urllib.request
+        rel = '' if sys.argv[1] == '.' else sys.argv[1].rstrip('/') + '/'
+        out, page = [], 1
+        while page < 40:
+            r = urllib.request.Request(f"{os.environ['API']}/pulls/{os.environ['PR']}/files?per_page=100&page={page}",
+                headers={'Authorization': 'Bearer ' + os.environ['GH_TOKEN'], 'Accept': 'application/vnd.github+json'})
+            d = json.load(urllib.request.urlopen(r, timeout=30))
+            out += [f['filename'] for f in d if f.get('status') != 'removed']
+            if len(d) < 100: break
+            page += 1
+        for f in out:
+            if f.startswith(rel) and f.endswith(('.cs', '.razor')): print(f[len(rel):])
         EOF
-        summary=$(grep '^sbox-compile: \(OK\|FAILED\)' "$RUNNER_TEMP/sbox-compile.out" | tail -1)
-        secs=$(sed -nE 's/.*seconds=([0-9]+).*/\1/p' <<<"$summary")
+              then mode="changed:$RUNNER_TEMP/changed.txt"; echo "access check: $(wc -l < "$RUNNER_TEMP/changed.txt") changed code file(s)"
+              else echo "access check: could not list the PR's files, checking everything"; fi
+            fi ;;
+          *) echo "::error::access must be auto, full or off"; exit 2 ;;
+        esac
+        set +e
+        if [ "$CACHE_HIT" = true ]; then
+          echo "sbox-compile: OK errors=0 warnings=0 seconds=0 build=$ENGINE_BUILD (cached: this exact code already compiled on this s&box build)" | tee "$RUNNER_TEMP/sbox-compile.out"
+          sbox-compile . ${CSPROJ:+--csproj "$CSPROJ"} --access-only --access "$mode" | tee -a "$RUNNER_TEMP/sbox-compile.out"
+          rc=${PIPESTATUS[0]}
+        else
+          sbox-compile . ${CSPROJ:+--csproj "$CSPROJ"} --access "$mode" | tee "$RUNNER_TEMP/sbox-compile.out"
+          rc=${PIPESTATUS[0]}
+        fi
+        set -e
+        grep -q '^sbox-compile: OK' "$RUNNER_TEMP/sbox-compile.out" && [ "$CACHE_HIT" != true ] && { mkdir -p "$RUNNER_TEMP/sbox-compile-ok"; date -u > "$RUNNER_TEMP/sbox-compile-ok/ok"; echo "compile_ok=true" >> "$GITHUB_OUTPUT"; }
+        # annotations: msbuild (absolute paths) and sbox-access (paths relative to the project)
+        python3 - "$SBOX_COMPILE_LOG" "$RUNNER_TEMP/sbox-compile.out" "$root" "$GITHUB_WORKSPACE" <<'EOF'
+        import os, re, sys
+        log, out, root, ws = sys.argv[1:5]
+        seen, warn = set(), 0
+        rx = re.compile(r'^\s*([^(\s][^(]*)\((\d+),(\d+)\): (error|warning) ([A-Z]+\d+): (.*?)(?: \[[^\]]*\])?$')
+        for path in (log, out):
+            for line in open(path, errors='replace') if os.path.exists(path) else []:
+                m = rx.match(line.rstrip())
+                if not m: continue
+                f, l, c, kind, code, msg = m.groups()
+                f = f if os.path.isabs(f) else os.path.join(root, f)
+                key = (f, l, code)
+                if key in seen: continue
+                seen.add(key)
+                if kind == 'warning':
+                    warn += 1
+                    if warn > 20: continue
+                print(f'::{kind} file={os.path.relpath(f, ws)},line={l},col={c}::{code}: {msg}')
+        EOF
+        # (GitHub runs this with -e -o pipefail: a grep without a match must not end the step)
+        csum=$(grep '^sbox-compile: \(OK\|FAILED\)' "$RUNNER_TEMP/sbox-compile.out" | tail -1 || true)
+        asum=$(grep '^sbox-access: \(OK\|FAILED\)' "$RUNNER_TEMP/sbox-compile.out" | tail -1 || true)
+        secs=$(sed -nE 's/.*seconds=([0-9]+).*/\1/p' <<<"$csum" || true)
         echo "seconds=${secs:-0}" >> "$GITHUB_OUTPUT"
-        { echo "### s&box compile: $([ $rc = 0 ] && echo passed || echo FAILED)"; echo; echo "\`$summary\`"; echo; } >> "$GITHUB_STEP_SUMMARY"
+        findings=$(grep -E '\): error SB[0-9]+:' "$RUNNER_TEMP/sbox-compile.out" | head -15 || true)
+        {
+          echo "### s&box compile: $([ $rc = 0 ] && echo passed || echo FAILED)"; echo
+          echo "\`$csum\`"; echo
+          [ -n "$asum" ] && { echo "\`$asum\`"; echo; }
+          [ -n "$findings" ] && { echo '```'; echo "$findings"; echo '```'; echo; }
+        } >> "$GITHUB_STEP_SUMMARY"
+        # optional sticky PR comment
+        if [ "$EVENT" = pull_request ] && [ -n "$PR" ] && [ "$COMMENT" != off ]; then
+          RC=$rc CSUM="$csum" ASUM="$asum" FINDINGS="$findings" python3 - <<'EOF' || echo "::warning::could not post the PR comment (needs pull-requests: write)"
+        import json, os, urllib.request
+        e = os.environ; mark = '<!-- sbox-verify:compile -->'
+        def call(method, url, body=None):
+            r = urllib.request.Request(url, method=method, data=json.dumps(body).encode() if body else None,
+                headers={'Authorization': 'Bearer ' + e['GH_TOKEN'], 'Accept': 'application/vnd.github+json'})
+            return json.load(urllib.request.urlopen(r, timeout=30))
+        ok = e['RC'] == '0'
+        body = (f"{mark}\n**s&box compile + access check: {'passed' if ok else 'FAILED'}**\n\n`{e['CSUM']}`\n\n" +
+                (f"`{e['ASUM']}`\n\n" if e['ASUM'] else '') + (f"```\n{e['FINDINGS']}\n```\n\n" if e['FINDINGS'] else '') +
+                f"[Run]({e['RUN_URL']})")
+        old = [c for c in call('GET', f"{e['API']}/issues/{e['PR']}/comments?per_page=100") if mark in (c.get('body') or '')]
+        if old: call('PATCH', f"{e['API']}/issues/comments/{old[-1]['id']}", {'body': body})
+        elif not ok or e['COMMENT'] == 'always': call('POST', f"{e['API']}/issues/{e['PR']}/comments", {'body': body})
+        EOF
+        fi
+        RC=$rc KIND=compile LINE1="$csum" LINE2="$asum" FINDINGS="$findings" sbox-result || true
         exit $rc
+
+    - name: Save the compile cache
+      if: always() && steps.compile.outputs.compile_ok == 'true' && inputs.cache == 'true'
+      uses: actions/cache/save@v5
+      with:
+        path: ${{ runner.temp }}/sbox-compile-ok
+        key: ${{ steps.cache.outputs.cache-primary-key }}
 
     - name: Map-load test (dedicated server)
       id: maps
@@ -112,7 +225,13 @@ runs:
         [ "$ALL" = true ] && args+=(--all)
         [ "$STRICT" = true ] && args+=(--strict)
         echo "json=$RUNNER_TEMP/maptest.json" >> "$GITHUB_OUTPUT"
-        sbox-maptest . "${args[@]}"
+        set +e
+        sbox-maptest . "${args[@]}" | tee "$RUNNER_TEMP/sbox-maptest.out"
+        rc=${PIPESTATUS[0]}
+        set -e
+        mline=$(grep '^sbox-maptest: ' "$RUNNER_TEMP/sbox-maptest.out" | tail -1 || true)
+        RC=$rc KIND=maps LINE1="$mline" sbox-result || true
+        exit $rc
 
     - name: Keep the server log
       if: always() && inputs.maps == 'true' && steps.maps.outcome != 'skipped'

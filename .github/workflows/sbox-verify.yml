@@ -15,11 +15,13 @@ on:
       project:   { type: string,  default: "." }
       compile:   { type: boolean, default: true }
       csproj:    { type: string,  default: "" }
+      access:    { type: string,  default: "auto", description: "auto (PRs: changed files only) | full | off" }
+      comment:   { type: string,  default: "off", description: "PR comment: off | failures | always (needs pull-requests: write)" }
       maps:      { type: boolean, default: false }
       scenes:    { type: string,  default: "" }
       all-scenes: { type: boolean, default: false }
       strict:    { type: boolean, default: false }
-      engine:    { type: string,  default: "current" }
+      engine:    { type: string,  default: "current", description: "current | previous | staging" }
       lfs:       { type: boolean, default: false, description: "Check out Git LFS files (needed by the map test when assets are in LFS)" }
       timeout-minutes: { type: number, default: 45 }
     outputs:
@@ -46,6 +48,8 @@ jobs:
           project: ${{ inputs.project }}
           compile: ${{ inputs.compile }}
           csproj: ${{ inputs.csproj }}
+          access: ${{ inputs.access }}
+          comment: ${{ inputs.comment }}
           maps: ${{ inputs.maps }}
           scenes: ${{ inputs.scenes }}
           all-scenes: ${{ inputs.all-scenes }}
