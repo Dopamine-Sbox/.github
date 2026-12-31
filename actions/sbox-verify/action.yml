@@ -170,11 +170,12 @@ runs:
                     if warn > 20: continue
                 print(f'::{kind} file={os.path.relpath(f, ws)},line={l},col={c}::{code}: {msg}')
         EOF
-        csum=$(grep '^sbox-compile: \(OK\|FAILED\)' "$RUNNER_TEMP/sbox-compile.out" | tail -1)
-        asum=$(grep '^sbox-access: \(OK\|FAILED\)' "$RUNNER_TEMP/sbox-compile.out" | tail -1)
-        secs=$(sed -nE 's/.*seconds=([0-9]+).*/\1/p' <<<"$csum")
+        # (GitHub runs this with -e -o pipefail: a grep without a match must not end the step)
+        csum=$(grep '^sbox-compile: \(OK\|FAILED\)' "$RUNNER_TEMP/sbox-compile.out" | tail -1 || true)
+        asum=$(grep '^sbox-access: \(OK\|FAILED\)' "$RUNNER_TEMP/sbox-compile.out" | tail -1 || true)
+        secs=$(sed -nE 's/.*seconds=([0-9]+).*/\1/p' <<<"$csum" || true)
         echo "seconds=${secs:-0}" >> "$GITHUB_OUTPUT"
-        findings=$(grep -E '\): error SB[0-9]+:' "$RUNNER_TEMP/sbox-compile.out" | head -15)
+        findings=$(grep -E '\): error SB[0-9]+:' "$RUNNER_TEMP/sbox-compile.out" | head -15 || true)
         {
           echo "### s&box compile: $([ $rc = 0 ] && echo passed || echo FAILED)"; echo
           echo "\`$csum\`"; echo
@@ -228,7 +229,8 @@ runs:
         sbox-maptest . "${args[@]}" | tee "$RUNNER_TEMP/sbox-maptest.out"
         rc=${PIPESTATUS[0]}
         set -e
-        RC=$rc KIND=maps LINE1="$(grep '^sbox-maptest: ' "$RUNNER_TEMP/sbox-maptest.out" | tail -1)" sbox-result || true
+        mline=$(grep '^sbox-maptest: ' "$RUNNER_TEMP/sbox-maptest.out" | tail -1 || true)
+        RC=$rc KIND=maps LINE1="$mline" sbox-result || true
         exit $rc
 
     - name: Keep the server log
